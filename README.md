@@ -11,7 +11,7 @@ Planning des séances entre amis. Module de **Jellyflix** pour Jellyfin, chargé
 ## Prérequis
 
 - Jellyfin **10.11** ou **12.x**, client web (navigateur, Jellyfin Media Player…)
-- [**Jellyflix Core**](https://github.com/Erusel/Jellyflix-Core) : c'est lui qui charge les scripts de ce module
+- [**Jellyflix Core**](https://github.com/Erusel/Jellyflix-Core) **1.1.0 ou plus** : c'est lui qui charge les scripts de ce module
 - le [thème CSS Jellyflix](https://github.com/Erusel/Jellyflix) (une ligne dans *Tableau de bord → Général → CSS personnalisé*)
 
 ## Installation
@@ -42,10 +42,10 @@ Avant le plugin, le planning était caché dans la « mention de connexion » (B
 
 | Fichier | Rôle |
 |---|---|
-| `src/Web/10-planning.js` | le planning (`window.nfPlanning`) |
+| `src/Web/700-planning.js` | le planning (`window.nfPlanning`) |
 | `src/Api/PlanningController.cs` | stockage du planning sur le serveur (`/Jellyflix/Planning`) |
 
-Les scripts de `src/Web/` sont intégrés à la DLL ; Jellyflix Core les assemble avec ceux des autres modules, dans l'ordre alphabétique des fichiers.
+Les scripts de `src/Web/` sont intégrés à la DLL ; Jellyflix Core les assemble avec ceux des autres modules, dans l'ordre du numéro qui commence leur nom (tous modules confondus : Core 0xx, Interface 1xx à 4xx et 900, Lecteur 350, Studio 600, Planning 700, Notifications 800).
 
 ## Compiler
 

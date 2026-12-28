@@ -6,6 +6,5 @@
   "owner": "Erusel",
   "category": "General",
   "overview": "Planning des séances entre amis",
-  "description": "Séances répétables (séries, films, listes), calendrier, bloc « Au programme » sur l'accueil, rappels, bouton Lancer et export .ics. Le planning est enregistré sur le serveur par le plugin. Nécessite Jellyflix Core.",
-  "order": 70
+  "description": "Séances répétables (séries, films, listes), calendrier, bloc « Au programme » sur l'accueil, rappels, bouton Lancer et export .ics. Le planning est enregistré sur le serveur par le plugin. Nécessite Jellyflix Core."
 }
