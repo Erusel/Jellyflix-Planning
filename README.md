@@ -45,7 +45,7 @@ Avant le plugin, le planning était caché dans la « mention de connexion » (B
 | `src/Web/700-planning.js` | le planning (`window.nfPlanning`) |
 | `src/Api/PlanningController.cs` | stockage du planning sur le serveur (`/Jellyflix/Planning`) |
 
-Les scripts de `src/Web/` sont intégrés à la DLL ; Jellyflix Core les assemble avec ceux des autres modules, dans l'ordre du numéro qui commence leur nom (tous modules confondus : Core 0xx, Interface 1xx à 4xx et 900, Lecteur 350, Studio 600, Planning 700, Notifications 800).
+Les scripts de `src/Web/` sont intégrés à la DLL ; Jellyflix Core les assemble avec ceux des autres modules, dans l'ordre du numéro qui commence leur nom (tous modules confondus : Core 0xx, 350 pour le lecteur et 8xx pour les notifications, Interface 1xx à 4xx et 900, Studio 600, Planning 700).
 
 ## Compiler
 
