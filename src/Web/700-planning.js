@@ -2216,18 +2216,23 @@
     setTimeout(function () { if (el.isConnected) el.remove(); }, 45000);
   }
 
-  /* ---------- Boutons d'accès ---------- */
-  var panelBtn = false;
+  /* ---------- Accès : page Réglages et menu du tableau de bord (Jellyflix Core) ---------- */
+  var panelBtn = false, dashLink = false;
   function ensureLaunchers() {
     if (!uid()) return;
-    if (!panelBtn) {   // bouton du panneau ⚙ (Jellyflix Core)
+    if (!panelBtn) {   // raccourci de la page Réglages (Jellyflix Core)
       panelBtn = true;
       Jellyflix.settings.button({ id: "nfpl-panel-btn", label: "\ud83d\udcc5 Planning des s\u00e9ances", order: 30, onClick: function () { openOverlay({ tab: "cal" }); } });
     }
     checkAdmin().then(function (ad) {
       var l = document.getElementById("nfpl-launch");
       if (!ad) { if (l) l.remove(); return; }
-      if (!l) {
+      if (Jellyflix.dashboard) {   // Core 1.3 et plus : entrée dans le menu du tableau de bord
+        if (!dashLink) { dashLink = true; Jellyflix.dashboard.link({ id: "nfpl-dash", label: "Planning", icon: "event", order: 30, run: function () { openOverlay({ tab: "events" }); } }); }
+        if (l) l.remove();
+        return;
+      }
+      if (!l) {   // Core plus ancien : bouton flottant sur les pages d'administration
         l = document.createElement("button");
         l.id = "nfpl-launch";
         l.innerHTML = '<span class="material-icons">event</span>Planning';

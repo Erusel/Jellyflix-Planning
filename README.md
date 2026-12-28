@@ -6,7 +6,7 @@ Planning des séances entre amis. Module de **Jellyflix** pour Jellyfin, chargé
 - Contenu : une série (épisodes dans l'ordre), une liste de films / épisodes ou une séance libre — y compris des titres hors médiathèque (TMDB / IMDb, épisodes via TVmaze)
 - Vue calendrier, liste, séances passées ; « quel épisode on regarde » calculé pour chaque séance
 - Bloc « Au programme » sur l'accueil, rappel avant la séance, bouton Lancer, export .ics
-- Modifiable par les administrateurs (panneau ⚙, tableau de bord, Studio)
+- Modifiable par les administrateurs (page Réglages, section « Jellyflix » du menu du tableau de bord, Studio)
 
 ## Prérequis
 
