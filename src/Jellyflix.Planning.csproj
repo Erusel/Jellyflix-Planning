@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Une seule source, deux compilations :
+      dotnet build -p:JellyfinVersion=10.11.0   → Jellyfin 10.11 (net9.0)
+      dotnet build -p:JellyfinVersion=12.0.0    → Jellyfin 12.x  (net10.0)
+  -->
+  <PropertyGroup>
+    <JellyfinVersion Condition="'$(JellyfinVersion)' == ''">10.11.0</JellyfinVersion>
+    <TargetFramework Condition="$(JellyfinVersion.StartsWith('10.'))">net9.0</TargetFramework>
+    <TargetFramework Condition="!$(JellyfinVersion.StartsWith('10.'))">net10.0</TargetFramework>
+    <AssemblyName>Jellyflix.Planning</AssemblyName>
+    <RootNamespace>Jellyflix.Planning</RootNamespace>
+    <Version>1.0.0</Version>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="Jellyfin.Controller" Version="$(JellyfinVersion)" ExcludeAssets="runtime" />
+    <PackageReference Include="Jellyfin.Model" Version="$(JellyfinVersion)" ExcludeAssets="runtime" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Scripts du navigateur : Jellyflix Core les assemble dans l'ordre alphabétique -->
+    <EmbeddedResource Include="Web\*.js" LogicalName="Jellyflix.web.%(Filename)%(Extension)" />
+  </ItemGroup>
+
+</Project>
