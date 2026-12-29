@@ -20,7 +20,13 @@
    - pour tout le monde : page Planning (à venir / passées), bloc « Au programme » sur l'accueil,
      rappel avant la séance, bouton Lancer (met tous les épisodes de la séance en file)
    - export .ics (Google Agenda, Outlook, téléphone)
-   - modifiable par les administrateurs : Studio → Planning, bouton du tableau de bord
+   - fiche du film / de la série / de l'épisode en un clic (titre, bouton Fiche, chaque épisode de la séance)
+   - suppression définitive d'une date (elle disparaît partout, le suivi des épisodes l'ignore), rétablissable
+     depuis l'onglet Séances ; nettoyage des séances terminées
+   - journal (admins) : qui a changé quoi et quand, noté par le serveur
+   - accès (admins) : liste noire de profils privés de planning (ni page, ni bloc « Au programme », ni rappels ;
+     le serveur refuse aussi de leur envoyer le planning)
+   - modifiable par les administrateurs : page Planning, menu du tableau de bord
    Stockage : sur le serveur, par le plugin Jellyflix Planning (/Jellyflix/Planning) :
    lisible par les utilisateurs connectés, modifiable par les admins. Un ancien planning rangé
    dans la « mention de connexion » est déplacé tout seul à la première visite d'un admin.
@@ -81,6 +87,14 @@
 
   /* ---------- Stockage : plugin Jellyflix Planning (/Jellyflix/Planning) ---------- */
   var plan = { v: 1, events: [] }, planP = null, planT = 0, loaded = false, planVer = 0, planJson = "";
+  // denied : ce profil est sur la liste noire du planning (le serveur répond 403)
+  var denied = false;
+  function setDenied(v) {
+    if (denied === v) return;
+    denied = v;
+    planVer++;
+    document.documentElement.classList.toggle("nfpl-denied", v);
+  }
   function setPlan(d) {
     var j = JSON.stringify(d);
     if (j !== planJson) { planJson = j; planVer++; }
@@ -126,12 +140,16 @@
 
   function fetchPlan() {
     return getJ("Jellyflix/Planning", { nfpl: Date.now() }).then(function (r) {
+      setDenied(false);
       if (r && r.exists) return valid(r.plan);
       return getJ("Branding/Configuration", { nfpl: Date.now() }).then(function (cfg) {
         var d = parse(cfg && cfg.LoginDisclaimer);
         if (!d.events.length) return d;
         return migrate().then(function () { return d; }, function () { return d; });
       });
+    }, function (e) {
+      if (e && e.status === 403) { setDenied(true); return { v: 1, events: [] }; }
+      throw e;
     });
   }
 
@@ -146,17 +164,23 @@
     return planP;
   }
 
-  // relit le planning à jour, applique la modification, enregistre (admins)
-  function savePlan(mut) {
+  // relit le planning à jour, applique la modification, enregistre (admins).
+  // note : la modification en clair, pour le journal (le serveur ajoute qui et quand)
+  function savePlan(mut, note) {
     return fetchPlan().then(function (d) {
       if (mut(d) === false) return d;
-      return send("POST", "Jellyflix/Planning", null, d).then(function () {
+      return send("POST", "Jellyflix/Planning", note ? { note: String(note).slice(0, 380) } : null, d).then(function () {
+        journalDirty = true;
         setPlan(d); planP = Promise.resolve(d); planT = Date.now();
         refreshAll();
         return d;
       });
     });
   }
+
+  var journalDirty = true;
+  function dateTxt(k) { return dayLabel(pkey(k)).toLowerCase(); }
+  function noteFor(ev, what, k) { return what + " : « " + titleOf(ev) + " »" + (k ? " (" + dateTxt(k) + ")" : ""); }
 
   /* ---------- Administrateur ? ---------- */
   var adminP = null, adminUid = null, isAdmin = false;
@@ -176,8 +200,12 @@
   function ovOf(ev, k) { return (ev.ov && ev.ov[k]) || null; }
   function perOf(ev, k) { var o = ovOf(ev, k); return Math.max(1, (o && o.per) || ev.per || 1); }
 
-  // jours (clés AAAA-MM-JJ) où la séance a lieu, dans [fromKey, toKey)
+  function isDel(ev, k) { return !!(ev.ov && ev.ov[k] && ev.ov[k].del); }
+  // jours (clés AAAA-MM-JJ) où la séance a lieu, dans [fromKey, toKey) ; les dates supprimées n'existent plus
   function occKeys(ev, fromKey, toKey) {
+    return occKeysAll(ev, fromKey, toKey).filter(function (k) { return !isDel(ev, k); });
+  }
+  function occKeysAll(ev, fromKey, toKey) {
     var r = ev.rec || {}, out = [];
     if (r.type === "once") {
       if (r.date && r.date >= fromKey && r.date < toKey) out.push(r.date);
@@ -213,6 +241,13 @@
   function firstKey(ev) {
     var r = ev.rec || {};
     return r.type === "once" ? r.date : (occKeys(ev, r.start || dkey(new Date()), dkey(addDays(new Date(), 800)))[0] || r.start);
+  }
+  function delCount(ev) { return Object.keys(ev.ov || {}).filter(function (k) { return ev.ov[k] && ev.ov[k].del; }).length; }
+  // séance terminée : date unique passée, ou date de fin passée
+  function isOver(ev) {
+    var r = ev.rec || {}, today = dkey(new Date());
+    if (r.type === "once") return !!r.date && r.date < today;
+    return !!r.until && r.until < today;
   }
 
   // prochaine séance non annulée pas encore terminée
@@ -585,6 +620,31 @@
   }
 
   /* ---------- Lecture : toute la séance en file d'attente ---------- */
+  // ouvre la fiche (fenêtre Jellyflix si disponible, sinon la page de Jellyfin)
+  function openFiche(id) {
+    if (!id) return false;
+    if (window.nfOpenModal && window.nfOpenModal(id)) return true;
+    window.location.hash = "#/details?id=" + id;
+    return true;
+  }
+  // la fiche d'une séance : la série, sinon le premier élément de cette séance (ou de la liste) présent dans la médiathèque
+  function openEvFiche(ev, k) {
+    if (ev.kind === "series") {
+      var sid = ev.seriesId || ev._lib;
+      if (sid) return Promise.resolve(openFiche(sid));
+      if (ev.ext) { window.open(extUrl(ev.ext, "Series"), "_blank", "noopener"); return Promise.resolve(true); }
+    }
+    if (ev.kind !== "list") { toast("Pas de fiche pour une séance libre"); return Promise.resolve(false); }
+    return contentList(ev).then(function (list) {
+      var en = k ? sessionEntries(ev, list, k) : [];
+      var pick = en.filter(function (e) { return !e.ext; })[0] || list.filter(function (e) { return !e.ext; })[0];
+      if (pick) return openFiche(pick.Id);
+      toast("Pas (encore) dans la médiathèque");
+      return false;
+    });
+  }
+  function hasFiche(ev) { return ev.kind === "list" || (ev.kind === "series" && !!(ev.seriesId || ev._lib)); }
+
   function playIds(ids) {
     if (!ids.length) return;
     var a = api();
@@ -921,6 +981,65 @@
     #nfpl-remind { left: 3vw; right: 3vw; width: auto; bottom: calc(80px + env(safe-area-inset-bottom, 0px)); }
   }
   `;
+  css += `
+  /* liste noire : rien du planning pour ce profil */
+  html.nfpl-denied .nf-link[data-kind="planning"], html.nfpl-denied .nfpl-home, html.nfpl-denied #nfpl-remind { display: none !important; }
+  /* liens vers les fiches */
+  .nfpl-tlink { cursor: pointer; }
+  .nfpl-tlink:hover { text-decoration: underline; text-underline-offset: 3px; }
+  img.nfpl-hero-logo.nfpl-tlink:hover { filter: drop-shadow(0 0 12px rgba(255,255,255,.35)); }
+  .nfpl-eps li.lnk { cursor: pointer; }
+  .nfpl-eps li.lnk:hover { color: #fff; text-decoration: underline; text-underline-offset: 2px; }
+  .nfpl-evp.nfpl-tlink:hover { box-shadow: 0 0 0 2px #fff; }
+  .nfpl-hcard .nfpl-hinfo { position: absolute; top: .5rem; right: .5rem; z-index: 2; width: 32px; height: 32px; padding: 0; border-radius: 50%;
+    border: 1px solid rgba(255,255,255,.35); background: rgba(0,0,0,.45); color: #fff; cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
+    opacity: 0; transition: opacity .2s, background .2s; }
+  .nfpl-hcard:hover .nfpl-hinfo, .nfpl-hcard .nfpl-hinfo:focus-visible { opacity: 1; }
+  .nfpl-hcard .nfpl-hinfo:hover { background: rgba(255,255,255,.2); }
+  .nfpl-hcard .nfpl-hinfo .material-icons { font-size: 1.15rem; }
+  @media (hover: none) { .nfpl-hcard .nfpl-hinfo { opacity: 1; } }
+  /* onglets admin : Journal et Accès */
+  .nfpl-tab.adm { color: #9a9a9a; }
+  .nfpl-panelh { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem 1rem; margin-bottom: 1rem; }
+  .nfpl-panelh h2 { margin: 0; font-size: 1.25rem; }
+  .nfpl-panelh p { flex-basis: 100%; margin: 0; color: #999; font-size: .88rem; }
+  .nfpl-panelh .nfpl-sp { flex: 1; }
+  #nfpl .nfpl-panelh .nfpl-search { flex: 0 1 300px; width: auto; min-width: 200px; }
+  .nfpl-search:focus { outline: none; border-color: #777; }
+  .nfpl-log { border: 1px solid #262626; border-radius: 12px; background: #181818; overflow: hidden; }
+  .nfpl-logday { padding: .55rem 1rem; background: #1e1e1e; color: #888; font-size: .75rem; letter-spacing: 1px; text-transform: uppercase; }
+  .nfpl-logrow { display: grid; grid-template-columns: 52px 150px 1fr; gap: .8rem; align-items: baseline; padding: .6rem 1rem; border-top: 1px solid #222; font-size: .9rem; }
+  .nfpl-logrow time { color: #888; font-variant-numeric: tabular-nums; }
+  .nfpl-logrow b { overflow: hidden; color: #ddd; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+  .nfpl-logrow span { color: #e5e5e5; overflow-wrap: anywhere; }
+  .nfpl-acc { display: flex; flex-direction: column; border: 1px solid #262626; border-radius: 12px; background: #181818; overflow: hidden; }
+  .nfpl-accrow { display: flex; align-items: center; gap: .9rem; padding: .75rem 1rem; border-top: 1px solid #222; }
+  .nfpl-accrow:first-child { border-top: 0; }
+  .nfpl-accav { flex: none; width: 40px; height: 40px; border-radius: 6px; background: #333 center / cover no-repeat; color: #fff; font-weight: 700;
+    display: inline-flex; align-items: center; justify-content: center; }
+  .nfpl-accrow > div { flex: 1; min-width: 0; }
+  .nfpl-accrow b { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .nfpl-accrow small { color: #888; }
+  .nfpl-accrow.off b { color: #999; text-decoration: line-through; text-decoration-color: rgba(229,9,20,.7); }
+  .nfpl-sw { position: relative; flex: none; display: inline-flex; align-items: center; gap: .55rem; color: #bbb; font-size: .85rem; cursor: pointer; }
+  .nfpl-sw input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+  .nfpl-sw i { position: relative; width: 42px; height: 24px; border-radius: 999px; background: #444; transition: background .2s; }
+  .nfpl-sw i::after { content: ""; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%; background: #fff; transition: transform .2s; }
+  .nfpl-sw input:checked + i { background: var(--nf-red, #e50914); }
+  .nfpl-sw input:checked + i::after { transform: translateX(18px); }
+  .nfpl-sw input:focus-visible + i { outline: 2px solid #fff; outline-offset: 2px; }
+  .nfpl-sw input:disabled + i { opacity: .5; }
+  .nfpl-sw.busy { opacity: .6; pointer-events: none; }
+  .nfpl-dlg-f .nfpl-btn.danger:first-child { margin-right: auto; }
+  .nfpl-linkbtn { padding: 0; border: 0; background: none; color: inherit; font: inherit; text-decoration: underline; cursor: pointer; }
+  .nfpl-denied-msg { max-width: 520px; margin: 3rem auto; text-align: center; color: #aaa; }
+  .nfpl-denied-msg .material-icons { font-size: 3rem; color: #555; }
+  @media (max-width: 700px) {
+    .nfpl-logrow { grid-template-columns: 44px 1fr; }
+    .nfpl-logrow span { grid-column: 1 / -1; }
+    #nfpl .nfpl-panelh .nfpl-search { flex: 1 1 100%; min-width: 0; }
+  }
+  `;
   var st = document.createElement("style");
   st.id = "nfpl-style";
   st.textContent = css;
@@ -975,7 +1094,9 @@
         '<button class="nfpl-tab" data-tab="cal"><span class="material-icons">calendar_month</span>Calendrier</button>' +
         '<button class="nfpl-tab" data-tab="agenda"><span class="material-icons">view_agenda</span>\u00c0 venir</button>' +
         '<button class="nfpl-tab" data-tab="past"><span class="material-icons">history</span>Pass\u00e9es</button>' +
-        '<button class="nfpl-tab" data-tab="events"><span class="material-icons">tune</span>S\u00e9ances</button></div>' +
+        '<button class="nfpl-tab" data-tab="events"><span class="material-icons">tune</span>S\u00e9ances</button>' +
+        '<button class="nfpl-tab adm" data-tab="journal"><span class="material-icons">receipt_long</span>Journal</button>' +
+        '<button class="nfpl-tab adm" data-tab="access"><span class="material-icons">block</span>Acc\u00e8s</button></div>' +
         '<span class="nfpl-sp"></span><span class="nfpl-adm"></span></div>' +
       '<div class="nfpl-body"></div></div>';
     document.body.appendChild(root);
@@ -1088,7 +1209,7 @@
       if (!res.length) return;
       return savePlan(function (d) {
         res.forEach(function (r) { var e2 = d.events.filter(function (x) { return x.id === r.id; })[0]; if (e2) e2.ext = r.ext; });
-      });
+      }, "Mise \u00e0 jour automatique des \u00e9pisodes (hors m\u00e9diath\u00e8que)");
     }).catch(function () {}).then(function () { staleBusy = false; });
   }
 
@@ -1096,7 +1217,7 @@
 
   var lastSig = "";
   function curSig() {
-    return [tab, calMonth ? dkey(calMonth) : "", calSel, isAdmin, loaded, planVer, durVer, Math.floor(Date.now() / 600000)].join("|");
+    return [tab, calMonth ? dkey(calMonth) : "", calSel, isAdmin, loaded, denied, planVer, durVer, Math.floor(Date.now() / 600000)].join("|");
   }
   function render(force) {
     if (!root || root.hidden) return;
@@ -1104,13 +1225,21 @@
     if (!force && sig === lastSig) { renderHero(); return; }
     lastSig = sig;
     root.querySelectorAll(".nfpl-tab").forEach(function (b) { b.classList.toggle("on", b.getAttribute("data-tab") === tab); });
-    root.querySelector('[data-tab="events"]').style.display = isAdmin ? "" : "none";
+    ["events", "journal", "access"].forEach(function (k) { root.querySelector('[data-tab="' + k + '"]').style.display = isAdmin ? "" : "none"; });
+    root.querySelector(".nfpl-tabs").style.display = denied ? "none" : "";
     root.querySelector(".nfpl-adm").innerHTML = isAdmin ? '<button class="nfpl-btn pri" data-act="new"><span class="material-icons">add</span>Nouvelle s\u00e9ance</button>' : "";
     renderHero();
     var body = root.querySelector(".nfpl-body");
     if (!loaded) { body.innerHTML = '<div class="nfpl-empty">Chargement\u2026</div>'; return; }
+    if (denied && !isAdmin) {
+      body.innerHTML = '<div class="nfpl-denied-msg"><span class="material-icons">lock</span><h2>Planning non disponible</h2>' +
+        "<p>Ton profil n\u2019a pas acc\u00e8s au planning des s\u00e9ances. Demande \u00e0 un administrateur si c\u2019est une erreur.</p></div>";
+      return;
+    }
     if (tab === "events" && isAdmin) { renderEvents(body); return; }
-    if (tab === "events") tab = "cal";
+    if (tab === "journal" && isAdmin) { renderJournal(body); return; }
+    if (tab === "access" && isAdmin) { renderAccess(body); return; }
+    if (tab === "events" || tab === "journal" || tab === "access") tab = "cal";
     if (tab === "cal") { renderCalendar(body); return; }
     renderAgenda(body, tab === "past");
   }
@@ -1145,16 +1274,20 @@
       '<span class="nfpl-avn">' + esc(list.slice(0, 3).join(", ") + (list.length > 3 ? "\u2026" : "")) + "</span></div>";
   }
 
+  function ficheAttr(ev, k) {
+    return hasFiche(ev) ? ' class="nfpl-tlink" data-act="info" data-ev="' + ev.id + '"' + (k ? ' data-k="' + k + '"' : "") + ' title="Voir la fiche"' : "";
+  }
+
   function renderHero() {
     var hero = root.querySelector(".nfpl-hero");
-    var now = new Date(), o = loaded ? upcoming(90, 1)[0] : null;
+    var now = new Date(), o = loaded && !denied ? upcoming(90, 1)[0] : null;
     if (!o) {
       hero.className = "nfpl-hero empty";
       hero.removeAttribute("style");
       hero.innerHTML = '<div class="nfpl-hero-bg"></div><div class="nfpl-hero-in"><div class="nfpl-kicker">\ud83d\udcc5 Planning</div>' +
-        "<h1>" + (loaded ? "Rien de pr\u00e9vu pour l\u2019instant" : "Chargement\u2026") + "</h1>" +
+        "<h1>" + (!loaded ? "Chargement\u2026" : denied && !isAdmin ? "Planning non disponible" : "Rien de pr\u00e9vu pour l\u2019instant") + "</h1>" +
         '<p class="nfpl-hero-when">' + (isAdmin ? "Cr\u00e9e une s\u00e9ance r\u00e9guli\u00e8re (ex. tous les vendredis) ou une soir\u00e9e ponctuelle." :
-          "Les prochaines soir\u00e9es appara\u00eetront ici.") + "</p>" +
+          denied ? "" : "Les prochaines soir\u00e9es appara\u00eetront ici.") + "</p>" +
         (isAdmin && loaded ? '<div class="nfpl-acts"><button class="nfpl-btn white" data-act="new"><span class="material-icons">add</span>Nouvelle s\u00e9ance</button></div>' : "") + "</div>";
       return;
     }
@@ -1169,8 +1302,9 @@
       '<div class="nfpl-hero-in">' +
         '<div class="nfpl-kicker">' + (live ? '<span class="nfpl-dotlive"></span>En cours' : "Prochaine s\u00e9ance") +
           ' \u00b7 <span class="nfpl-count" data-start="' + o.start.getTime() + '">' + countdown(o.start - now) + "</span></div>" +
-        (vis.logo ? '<img class="nfpl-hero-logo" src="' + vis.logo + '" alt="" onerror="this.nextElementSibling.hidden=false;this.remove()"><h1 hidden>' + esc(titleOf(ev)) + "</h1>" :
-          "<h1>" + esc(titleOf(ev)) + "</h1>") +
+        (vis.logo ? '<img class="nfpl-hero-logo' + (hasFiche(ev) ? ' nfpl-tlink" data-act="info" data-ev="' + ev.id + '" data-k="' + o.key + '" title="Voir la fiche' : "") +
+            '" src="' + vis.logo + '" alt="" onerror="this.nextElementSibling.hidden=false;this.remove()"><h1 hidden' + ficheAttr(ev, o.key) + ">" + esc(titleOf(ev)) + "</h1>" :
+          "<h1" + ficheAttr(ev, o.key) + ">" + esc(titleOf(ev)) + "</h1>") +
         (ev.title && (ev.seriesName || "") && ev.title !== ev.seriesName ? '<div class="nfpl-hero-sub">' + esc(ev.seriesName) + "</div>" : "") +
         '<div class="nfpl-hero-when"><span class="material-icons">event</span>' + esc(dayLabel(o.start)) + " \u00b7 " + hm(o.start) + "\u2013" + hm(o.end) +
           '<span class="nfpl-hero-rec">' + esc(recLabel(ev)) + "</span></div>" +
@@ -1179,7 +1313,7 @@
         avatars(ev.who) +
         '<div class="nfpl-acts">' +
           (ev.kind !== "free" ? '<button class="nfpl-btn white" data-act="play" data-ev="' + ev.id + '" data-k="' + o.key + '"><span class="material-icons">play_arrow</span>Lancer la s\u00e9ance</button>' : "") +
-          (ev.kind === "series" && (ev.seriesId || ev._lib) ? '<button class="nfpl-btn glass" data-act="info" data-ev="' + ev.id + '"><span class="material-icons">info</span>Fiche</button>' : "") +
+          (hasFiche(ev) ? '<button class="nfpl-btn glass" data-act="info" data-ev="' + ev.id + '" data-k="' + o.key + '"><span class="material-icons">info</span>Fiche</button>' : "") +
           (extOf(ev) ? '<a class="nfpl-btn glass" target="_blank" rel="noopener" href="' + escA(extUrl(ev.ext, "Series")) + '"><span class="material-icons">open_in_new</span>' +
             (ev.ext.tmdb ? "TMDB" : ev.ext.imdb ? "IMDb" : "TVmaze") + "</a>" : "") +
           '<button class="nfpl-btn glass" data-day="' + o.key + '"><span class="material-icons">calendar_month</span>Voir le jour</button>' +
@@ -1241,7 +1375,8 @@
         ' <small>(invisible pour tout le monde)</small></div>' + hid.map(function (o) {
           return '<div class="nfpl-hiddenrow" style="--c:' + escA(o.ev.color || "#e50914") + '"><span class="nfpl-dot"></span><span>' + hm(o.start) + " \u00b7 " + esc(titleOf(o.ev)) + "</span>" +
             '<button class="nfpl-btn sm" data-act="unhide" data-ev="' + o.ev.id + '" data-k="' + o.key + '"><span class="material-icons">visibility</span>R\u00e9afficher</button>' +
-            '<button class="nfpl-btn sm" data-act="restore" data-ev="' + o.ev.id + '" data-k="' + o.key + '"><span class="material-icons">undo</span>R\u00e9tablir</button></div>';
+            '<button class="nfpl-btn sm" data-act="restore" data-ev="' + o.ev.id + '" data-k="' + o.key + '"><span class="material-icons">undo</span>R\u00e9tablir</button>' +
+            '<button class="nfpl-btn sm danger" data-act="deldate" data-ev="' + o.ev.id + '" data-k="' + o.key + '" title="Supprimer d\u00e9finitivement"><span class="material-icons">delete_forever</span></button></div>';
         }).join("") + "</div>" : "") +
       (isAdmin ? '<button class="nfpl-btn add" data-act="newday" data-k="' + calSel + '"><span class="material-icons">add</span>Ajouter une s\u00e9ance ce jour-l\u00e0</button>' : "");
   }
@@ -1317,7 +1452,8 @@
       soon ? '<span class="nfpl-badge soon">' + untilLabel(o.start - now) + "</span>" : "";
     var adm = isAdmin ? (
       (o.cancelled ? '<button class="nfpl-btn sm" data-act="restore" data-ev="' + ev.id + '" data-k="' + o.key + '"><span class="material-icons">undo</span>R\u00e9tablir</button>' +
-        '<button class="nfpl-btn sm" data-act="hide" data-ev="' + ev.id + '" data-k="' + o.key + '" title="Ne plus afficher cette s\u00e9ance annul\u00e9e (pour tout le monde)"><span class="material-icons">visibility_off</span>Masquer</button>' :
+        '<button class="nfpl-btn sm" data-act="hide" data-ev="' + ev.id + '" data-k="' + o.key + '" title="Ne plus afficher cette s\u00e9ance annul\u00e9e (pour tout le monde)"><span class="material-icons">visibility_off</span>Masquer</button>' +
+        '<button class="nfpl-btn sm danger" data-act="deldate" data-ev="' + ev.id + '" data-k="' + o.key + '" title="Supprimer d\u00e9finitivement cette date"><span class="material-icons">delete_forever</span>Supprimer</button>' :
         (tracks(ev) ? '<button class="nfpl-btn sm" data-act="startat" data-ev="' + ev.id + '" data-k="' + o.key + '"><span class="material-icons">playlist_play</span>Choisir les \u00e9pisodes</button>' : "") +
         '<button class="nfpl-btn sm" data-act="occedit" data-ev="' + ev.id + '" data-k="' + o.key + '"><span class="material-icons">tune</span>Cette date</button>' +
         (ev.auto === false && tracks(ev) && !isFreeEp(ev, o.key) && o.key === anchorKey(ev) ? '<button class="nfpl-btn sm" data-act="done" data-ev="' + ev.id + '" data-k="' + o.key + '"><span class="material-icons">task_alt</span>S\u00e9ance faite</button>' : "") +
@@ -1327,13 +1463,13 @@
       '<div class="nfpl-img" style="' + (bg ? "background-image:url('" + bg + "')" : "") + '">' +
         (logo ? '<img class="nfpl-logo" src="' + logo + '" alt="" onerror="this.remove()">' : "") + "</div>" +
       '<div class="nfpl-info"><div class="nfpl-when">' + esc(dayLabel(o.start)) + " \u00b7 " + hm(o.start) + "\u2013" + hm(o.end) + badge + "</div>" +
-        "<h3>" + esc(titleOf(ev)) + "</h3>" +
+        "<h3" + ficheAttr(ev, o.key) + ">" + esc(titleOf(ev)) + "</h3>" +
         (ev.kind !== "free" ? '<ul class="nfpl-eps" data-fill="' + ev.id + '" data-k="' + o.key + '"><li>\u2026</li></ul>' : "") +
         (o.ov && o.ov.note ? '<div class="nfpl-note">\ud83d\udcdd ' + esc(o.ov.note) + "</div>" : "") +
         '<div class="nfpl-meta">' + esc(recLabel(ev)) + (ev.who && ev.who.length ? " \u00b7 \ud83d\udc65 " + esc([].concat(ev.who).join(", ")) : "") +
           (ev.note ? " \u00b7 " + esc(ev.note) : "") + "</div>" +
         '<div class="nfpl-acts">' + (!o.cancelled && ev.kind !== "free" ? '<button class="nfpl-btn white sm" data-act="play" data-ev="' + ev.id + '" data-k="' + o.key + '"><span class="material-icons">play_arrow</span>Lancer la s\u00e9ance</button>' : "") +
-          (ev.kind === "series" && (ev.seriesId || ev._lib) ? '<button class="nfpl-btn sm" data-act="info" data-ev="' + ev.id + '"><span class="material-icons">info</span>Fiche</button>' : "") +
+          (hasFiche(ev) ? '<button class="nfpl-btn sm" data-act="info" data-ev="' + ev.id + '" data-k="' + o.key + '"><span class="material-icons">info</span>Fiche</button>' : "") +
           (xt ? '<a class="nfpl-btn sm" target="_blank" rel="noopener" href="' + escA(extUrl(xt, "Series")) + '"><span class="material-icons">open_in_new</span>' +
             (xt.tmdb ? "TMDB" : xt.imdb ? "IMDb" : "TVmaze") + "</a>" : "") +
           '<button class="nfpl-btn sm" data-act="ics" data-ev="' + ev.id + '"><span class="material-icons">event</span>.ics</button>' + adm + "</div>" +
@@ -1361,7 +1497,8 @@
         ul.innerHTML = en.map(function (e) {
           var played = e.UserData && e.UserData.Played;
           var later = e.ext && e.PremiereDate && String(e.PremiereDate).slice(0, 10) > today;
-          return '<li class="' + (played ? "done" : "") + '" title="' + escA(entryLabel(e)) + '">' + (e.ext ? "\ud83c\udf10 " : "") + esc(entryLabel(e)) +
+          return '<li class="' + (played ? "done" : "") + (e.ext ? "" : " lnk") + '"' + (e.ext ? "" : ' data-act="fiche" data-id="' + escA(e.Id) + '"') +
+            ' title="' + escA(entryLabel(e)) + (e.ext ? "" : " \u2014 voir la fiche") + '">' + (e.ext ? "\ud83c\udf10 " : "") + esc(entryLabel(e)) +
             (played ? " \u2713" : "") + (later ? ' <small style="color:#ffb74d">(sortie le ' + esc(dayLabel(pkey(String(e.PremiereDate).slice(0, 10))).toLowerCase()) + ")</small>" : "") + "</li>";
         }).join("");
         // rien de jouable sur le serveur : pas de bouton Lancer
@@ -1381,12 +1518,17 @@
       body.innerHTML = '<div class="nfpl-empty">Aucune s\u00e9ance.<br><br><button class="nfpl-btn pri" data-act="new">Cr\u00e9er une s\u00e9ance</button></div>';
       return;
     }
-    body.innerHTML = '<div style="display:flex;justify-content:flex-end;margin-bottom:.9rem"><button class="nfpl-btn sm" data-act="icsall"><span class="material-icons">event</span>Tout exporter (.ics)</button></div><div class="nfpl-evs">' +
+    var over = plan.events.filter(isOver).length;
+    body.innerHTML = '<div style="display:flex;flex-wrap:wrap;gap:.5rem;justify-content:flex-end;margin-bottom:.9rem">' +
+      (over ? '<button class="nfpl-btn sm" data-act="purge"><span class="material-icons">cleaning_services</span>Supprimer les s\u00e9ances termin\u00e9es (' + over + ")</button>" : "") +
+      '<button class="nfpl-btn sm" data-act="icsall"><span class="material-icons">event</span>Tout exporter (.ics)</button></div><div class="nfpl-evs">' +
       plan.events.map(function (ev) {
         var nk = ev.enabled === false ? null : nextUpcomingKey(ev);
         var pv = visuals(ev).poster;
-        return '<div class="nfpl-ev' + (ev.enabled === false ? " off" : "") + '" style="--c:' + escA(ev.color || "#e50914") + '"><div class="nfpl-evp" style="' +
-          (pv ? "background-image:url('" + pv + "')" : "") + '"></div><div><b>' + esc(titleOf(ev)) + "</b>" +
+        var nDel = delCount(ev);
+        return '<div class="nfpl-ev' + (ev.enabled === false ? " off" : "") + '" style="--c:' + escA(ev.color || "#e50914") + '"><div class="nfpl-evp' +
+          (hasFiche(ev) ? ' nfpl-tlink" data-act="info" data-ev="' + ev.id + '" title="Voir la fiche' : "") + '" style="' +
+          (pv ? "background-image:url('" + pv + "')" : "") + '"></div><div><b' + ficheAttr(ev) + ">" + esc(titleOf(ev)) + "</b>" +
           '<div class="nfpl-meta">' + esc(recLabel(ev)) + " \u00b7 " + (durAuto(ev) ? "\u2248 " + fmtDur(nk ? sessionMin(ev, nk) : (ev.dur || 120)) + " (auto)" :
             ev.epMode === "fit" ? "cr\u00e9neau de " + fmtDur(ev.dur || 120) : fmtDur(ev.dur || 120)) +
             (tracks(ev) ? " \u00b7 " + (ev.epMode === "fit" ? "\u00e9pisodes selon le cr\u00e9neau" : (ev.per || 1) + " par s\u00e9ance") + " \u00b7 " + (ev.auto === false ? "avance manuelle" : "avance automatique") :
@@ -1394,6 +1536,8 @@
           (extOf(ev) ? '<div class="nfpl-meta">' + esc(extInfo(ev.ext)) + "</div>" : "") +
           (nk ? '<div class="nfpl-meta">Prochaine : ' + esc(dayLabel(atTime(nk, ev.time))) + " \u00e0 " + esc(ev.time || "20:00") +
             (tracks(ev) ? ' \u00b7 <span data-next="' + ev.id + '" data-k="' + nk + '">\u2026</span>' : "") + "</div>" : '<div class="nfpl-meta">' + (ev.enabled === false ? "D\u00e9sactiv\u00e9e" : "Termin\u00e9e") + "</div>") +
+          (nDel ? '<div class="nfpl-meta">' + nDel + " date" + (nDel > 1 ? "s" : "") + " supprim\u00e9e" + (nDel > 1 ? "s" : "") +
+            ' \u00b7 <button type="button" class="nfpl-linkbtn" data-act="undel" data-ev="' + ev.id + '">tout r\u00e9tablir</button></div>' : "") +
           '<div class="nfpl-acts">' +
             '<button class="nfpl-btn sm" data-act="edit" data-ev="' + ev.id + '"><span class="material-icons">edit</span>Modifier</button>' +
             (extOf(ev) ? '<button class="nfpl-btn sm" data-act="extupd" data-ev="' + ev.id + '" title="Mettre \u00e0 jour la liste des \u00e9pisodes"><span class="material-icons">sync</span></button>' : "") +
@@ -1412,7 +1556,7 @@
   }
 
   /* ---------- Actions ---------- */
-  function setOv(evId, k, patch) {
+  function setOv(evId, k, patch, note) {
     return savePlan(function (d) {
       var ev = d.events.filter(function (e) { return e.id === evId; })[0];
       if (!ev) return false;
@@ -1420,12 +1564,15 @@
       var o = Object.assign({}, ev.ov[k] || {}, patch);
       Object.keys(o).forEach(function (x) { if (o[x] === null || o[x] === "" || o[x] === false) delete o[x]; });
       if (Object.keys(o).length) ev.ov[k] = o; else delete ev.ov[k];
-    });
+    }, note);
   }
 
   function onAct(act, evId, k, btn) {
     var ev = evById(evId);
+    if (act === "fiche") { openFiche(btn && btn.getAttribute("data-id")); return; }
     if (act === "new") { editEvent(null); return; }
+    if (act === "purge") { purgeDialog(); return; }
+    if (act === "clearlog") { clearJournal(); return; }
     if (act === "newday") { editEvent(null, { date: k }); return; }
     if (act === "icsall") { downloadIcs(plan.events.filter(function (e) { return e.enabled !== false; }), "jellyflix-planning.ics"); return; }
     if (!ev) return;
@@ -1441,20 +1588,28 @@
         if (ids.length) playIds(ids);
         else toast(en.length ? "Pas (encore) dans la m\u00e9diath\u00e8que" : "Rien \u00e0 lancer pour cette s\u00e9ance");
       });
-    } else if (act === "info") { if (window.nfOpenModal && (ev.seriesId || ev._lib)) window.nfOpenModal(ev.seriesId || ev._lib); }
+    } else if (act === "info") openEvFiche(ev, k);
     else if (act === "extupd" && ev.ext) {
       toast("Mise \u00e0 jour des \u00e9pisodes\u2026");
       fetchExtEpisodes(JSON.parse(JSON.stringify(ev.ext))).then(function (nx) {
-        return savePlan(function (d) { var e2 = d.events.filter(function (x) { return x.id === ev.id; })[0]; if (!e2) return false; e2.ext = nx; });
+        return savePlan(function (d) { var e2 = d.events.filter(function (x) { return x.id === ev.id; })[0]; if (!e2) return false; e2.ext = nx; }, noteFor(ev, "\u00c9pisodes mis \u00e0 jour"));
       }).then(function () { toast("\u00c9pisodes mis \u00e0 jour"); }, function (e) { toast("Erreur : " + errMsg(e)); });
     }
     else if (act === "ics") downloadIcs([ev], (titleOf(ev) || "seance").replace(/[\\/:*?"<>|]/g, "_") + ".ics");
     else if (act === "edit") editEvent(ev);
-    else if (act === "cancel") setOv(ev.id, k, { cancel: true }).then(function () { toast("S\u00e9ance annul\u00e9e"); }, function (e) { toast("Erreur : " + errMsg(e)); });
-    else if (act === "restore") setOv(ev.id, k, { cancel: null, hide: null }).then(function () { toast("S\u00e9ance r\u00e9tablie"); }, function (e) { toast("Erreur : " + errMsg(e)); });
-    else if (act === "hide") setOv(ev.id, k, { cancel: true, hide: true }).then(function () { toast("S\u00e9ance annul\u00e9e masqu\u00e9e"); }, function (e) { toast("Erreur : " + errMsg(e)); });
-    else if (act === "unhide") setOv(ev.id, k, { hide: null, cancel: true }).then(function () { toast("S\u00e9ance r\u00e9affich\u00e9e (toujours annul\u00e9e)"); }, function (e) { toast("Erreur : " + errMsg(e)); });
+    else if (act === "cancel") setOv(ev.id, k, { cancel: true }, noteFor(ev, "S\u00e9ance annul\u00e9e", k)).then(function () { toast("S\u00e9ance annul\u00e9e"); }, function (e) { toast("Erreur : " + errMsg(e)); });
+    else if (act === "restore") setOv(ev.id, k, { cancel: null, hide: null }, noteFor(ev, "S\u00e9ance r\u00e9tablie", k)).then(function () { toast("S\u00e9ance r\u00e9tablie"); }, function (e) { toast("Erreur : " + errMsg(e)); });
+    else if (act === "hide") setOv(ev.id, k, { cancel: true, hide: true }, noteFor(ev, "S\u00e9ance annul\u00e9e masqu\u00e9e", k)).then(function () { toast("S\u00e9ance annul\u00e9e masqu\u00e9e"); }, function (e) { toast("Erreur : " + errMsg(e)); });
+    else if (act === "unhide") setOv(ev.id, k, { hide: null, cancel: true }, noteFor(ev, "S\u00e9ance annul\u00e9e r\u00e9affich\u00e9e", k)).then(function () { toast("S\u00e9ance r\u00e9affich\u00e9e (toujours annul\u00e9e)"); }, function (e) { toast("Erreur : " + errMsg(e)); });
     else if (act === "occedit") occDialog(ev, k);
+    else if (act === "deldate") delDateDialog(ev, k);
+    else if (act === "undel") {
+      savePlan(function (d) {
+        var e = d.events.filter(function (x) { return x.id === ev.id; })[0];
+        if (!e || !e.ov) return false;
+        Object.keys(e.ov).forEach(function (x) { if (e.ov[x] && e.ov[x].del) delete e.ov[x]; });
+      }, noteFor(ev, "Dates supprim\u00e9es r\u00e9tablies")).then(function () { toast("Dates r\u00e9tablies"); }, function (e) { toast("Erreur : " + errMsg(e)); });
+    }
     else if (act === "startat") startAtDialog(ev, k);
     else if (act === "done") {
       contentList(ev).then(function (list) {
@@ -1463,18 +1618,151 @@
           var e = d.events.filter(function (x) { return x.id === ev.id; })[0];
           if (!e) return false;
           e.anchor = anchorFor(list[next], next);
-        });
+        }, noteFor(ev, "S\u00e9ance faite", k));
       }).then(function () { toast("C\u2019est not\u00e9, on passe \u00e0 la suite !"); }, function (e) { toast("Erreur : " + errMsg(e)); });
     } else if (act === "toggle") {
-      savePlan(function (d) { var e = d.events.filter(function (x) { return x.id === ev.id; })[0]; if (!e) return false; e.enabled = e.enabled === false; });
+      savePlan(function (d) { var e = d.events.filter(function (x) { return x.id === ev.id; })[0]; if (!e) return false; e.enabled = e.enabled === false; },
+        noteFor(ev, ev.enabled === false ? "S\u00e9ance activ\u00e9e" : "S\u00e9ance d\u00e9sactiv\u00e9e"));
     } else if (act === "dup") {
-      savePlan(function (d) { var c = JSON.parse(JSON.stringify(ev)); c.id = newId(); c.title = titleOf(ev) + " (copie)"; c.ov = {}; d.events.push(c); });
+      savePlan(function (d) { var c = JSON.parse(JSON.stringify(ev)); c.id = newId(); c.title = titleOf(ev) + " (copie)"; c.ov = {}; delete c._lib; d.events.push(c); }, noteFor(ev, "S\u00e9ance dupliqu\u00e9e"));
     } else if (act === "del") {
       dialog("Supprimer la s\u00e9ance", "<p>Supprimer \u00ab <b>" + esc(titleOf(ev)) + "</b> \u00bb et toutes ses dates ?</p>", [
         { label: "Annuler" },
-        { label: "Supprimer", danger: true, act: function () { return savePlan(function (d) { d.events = d.events.filter(function (x) { return x.id !== ev.id; }); }); } }
+        { label: "Supprimer", danger: true, act: function () { return savePlan(function (d) { d.events = d.events.filter(function (x) { return x.id !== ev.id; }); }, noteFor(ev, "S\u00e9ance supprim\u00e9e")); } }
       ]);
     }
+  }
+
+  // supprime une date pour de bon (une séance unique : la séance entière)
+  function delDateDialog(ev, k) {
+    var once = (ev.rec || {}).type === "once";
+    dialog("Supprimer d\u00e9finitivement", once ?
+      "<p>\u00ab <b>" + esc(titleOf(ev)) + "</b> \u00bb n\u2019a qu\u2019une date : la s\u00e9ance enti\u00e8re sera supprim\u00e9e.</p>" :
+      "<p>Supprimer la s\u00e9ance du <b>" + esc(dateTxt(k)) + "</b> de \u00ab <b>" + esc(titleOf(ev)) + "</b> \u00bb ?</p>" +
+      '<p class="nfpl-hint">Elle dispara\u00eet du calendrier, de l\u2019accueil et des rappels, pour tout le monde. Le suivi des \u00e9pisodes l\u2019ignore ' +
+      "(rien n\u2019est d\u00e9cal\u00e9). Elle reste r\u00e9tablissable depuis l\u2019onglet S\u00e9ances.</p>", [
+      { label: "Annuler" },
+      { label: "Supprimer", danger: true, act: function () {
+        return savePlan(function (d) {
+          if (once) { d.events = d.events.filter(function (x) { return x.id !== ev.id; }); return; }
+          var e = d.events.filter(function (x) { return x.id === ev.id; })[0];
+          if (!e) return false;
+          e.ov = e.ov || {};
+          e.ov[k] = { del: true };
+        }, once ? noteFor(ev, "S\u00e9ance supprim\u00e9e") : noteFor(ev, "Date supprim\u00e9e", k)).then(function () { toast(once ? "S\u00e9ance supprim\u00e9e" : "Date supprim\u00e9e"); });
+      } }
+    ]);
+  }
+
+  // séances terminées (date unique passée ou date de fin passée) : supprimées d'un coup
+  function purgeDialog() {
+    var list = plan.events.filter(isOver);
+    if (!list.length) { toast("Aucune s\u00e9ance termin\u00e9e"); return; }
+    dialog("Supprimer les s\u00e9ances termin\u00e9es", "<p>Ces s\u00e9ances n\u2019ont plus de date \u00e0 venir :</p><ul>" +
+      list.map(function (ev) { return "<li><b>" + esc(titleOf(ev)) + "</b> \u2014 " + esc(recLabel(ev)) + "</li>"; }).join("") +
+      '</ul><p class="nfpl-hint">Elles disparaissent aussi de l\u2019onglet \u00ab Pass\u00e9es \u00bb. Action d\u00e9finitive.</p>', [
+      { label: "Annuler" },
+      { label: "Tout supprimer (" + list.length + ")", danger: true, act: function () {
+        var ids = list.map(function (ev) { return ev.id; });
+        return savePlan(function (d) {
+          var n0 = d.events.length;
+          d.events = d.events.filter(function (x) { return ids.indexOf(x.id) < 0; });
+          if (d.events.length === n0) return false;
+        }, "S\u00e9ances termin\u00e9es supprim\u00e9es : " + list.map(titleOf).join(", ")).then(function () { toast("S\u00e9ances termin\u00e9es supprim\u00e9es"); });
+      } }
+    ]);
+  }
+
+  /* ---------- Onglet Journal (admins) ---------- */
+  var journal = null, journalErr = "", journalQ = "";
+  function loadJournal() {
+    return getJ("Jellyflix/Planning/Journal", { nfpl: Date.now() }).then(function (r) {
+      journal = Array.isArray(r) ? r : []; journalErr = ""; journalDirty = false;
+    }, function (e) {
+      journal = []; journalDirty = false;
+      journalErr = e && e.status === 404 ? "Le journal arrive avec Jellyflix Planning 1.1 c\u00f4t\u00e9 serveur : mets le plugin \u00e0 jour et red\u00e9marre Jellyfin." : "Journal illisible (" + errMsg(e) + ").";
+    });
+  }
+  function renderJournal(body) {
+    body.innerHTML = '<div class="nfpl-panelh"><h2>Journal</h2><span class="nfpl-sp"></span>' +
+      '<input type="search" class="nfpl-search" placeholder="Filtrer (titre, personne\u2026)" value="' + escA(journalQ) + '">' +
+      '<button class="nfpl-btn sm" data-act="clearlog"><span class="material-icons">delete_sweep</span>Vider</button>' +
+      "<p>Chaque modification du planning, avec qui l\u2019a faite et quand (les 1000 derni\u00e8res).</p></div><div class=\"nfpl-logbox\"></div>";
+    var box = body.querySelector(".nfpl-logbox"), inp = body.querySelector(".nfpl-search");
+    inp.addEventListener("input", function () { journalQ = inp.value; paintJournal(box); });
+    if (journal && !journalDirty) { paintJournal(box); return; }
+    box.innerHTML = '<div class="nfpl-empty">Chargement\u2026</div>';
+    loadJournal().then(function () { if (box.isConnected) paintJournal(box); });
+  }
+  function paintJournal(box) {
+    if (journalErr) { box.innerHTML = '<div class="nfpl-empty">' + esc(journalErr) + "</div>"; return; }
+    var q = journalQ.trim().toLowerCase();
+    var list = (journal || []).filter(function (e) { return !q || ((e.user || "") + " " + (e.text || "")).toLowerCase().indexOf(q) >= 0; });
+    if (!list.length) { box.innerHTML = '<div class="nfpl-empty">' + (q ? "Rien ne correspond." : "Rien pour l\u2019instant : les prochaines modifications seront not\u00e9es ici.") + "</div>"; return; }
+    var html = "", last = "";
+    list.slice(0, 400).forEach(function (e) {
+      var d = new Date(e.at), dk = isNaN(d) ? "" : dkey(d);
+      if (dk !== last) {
+        last = dk;
+        var lbl = isNaN(d) ? "Date inconnue" : d.toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long", year: "numeric" });
+        html += '<div class="nfpl-logday">' + esc(lbl) + "</div>";
+      }
+      html += '<div class="nfpl-logrow"><time>' + (isNaN(d) ? "" : hm(d)) + "</time><b>" + esc(e.user || "?") + "</b><span>" + esc(e.text || "") + "</span></div>";
+    });
+    box.innerHTML = '<div class="nfpl-log">' + html + "</div>" + (list.length > 400 ? '<p class="nfpl-hint">Seules les 400 plus r\u00e9centes sont affich\u00e9es : filtre pour retrouver les autres.</p>' : "");
+  }
+  function clearJournal() {
+    dialog("Vider le journal", "<p>Effacer tout l\u2019historique des modifications ? Le vidage, lui, restera not\u00e9.</p>", [
+      { label: "Annuler" },
+      { label: "Vider", danger: true, act: function () {
+        return send("DELETE", "Jellyflix/Planning/Journal").then(function () { journalDirty = true; render(true); toast("Journal vid\u00e9"); });
+      } }
+    ]);
+  }
+
+  /* ---------- Onglet Accès (admins) : liste noire ---------- */
+  function renderAccess(body) {
+    body.innerHTML = '<div class="nfpl-panelh"><h2>Acc\u00e8s au planning</h2>' +
+      "<p>D\u00e9coche un profil pour lui retirer le planning : plus de page Planning, plus de bloc \u00ab Au programme \u00bb, plus de rappels, " +
+      "et le serveur refuse de lui envoyer les s\u00e9ances. Les administrateurs gardent toujours l\u2019acc\u00e8s.</p></div>" +
+      '<div class="nfpl-accbox"><div class="nfpl-empty">Chargement\u2026</div></div>';
+    var box = body.querySelector(".nfpl-accbox");
+    Promise.all([getJ("Users"), getJ("Jellyflix/Planning/Access", { nfpl: Date.now() })]).then(function (r) {
+      var users = (r[0] || []).slice().sort(function (a, b) { return (a.Name || "").localeCompare(b.Name || "", "fr"); });
+      var blocked = (r[1] && r[1].blocked) || [];
+      var norm = function (id) { return String(id || "").replace(/-/g, "").toLowerCase(); };
+      var a = api();
+      box.innerHTML = '<div class="nfpl-acc">' + users.map(function (u) {
+        var ad = !!(u.Policy && u.Policy.IsAdministrator), off = !ad && blocked.indexOf(norm(u.Id)) >= 0;
+        var img = u.PrimaryImageTag ? a.getUrl("Users/" + u.Id + "/Images/Primary", { tag: u.PrimaryImageTag, maxHeight: 80 }) : "";
+        var sub = ad ? "Administrateur \u00b7 acc\u00e8s toujours autoris\u00e9" : off ? "Pas d\u2019acc\u00e8s au planning" : "Acc\u00e8s au planning";
+        if (u.Policy && u.Policy.IsDisabled) sub += " \u00b7 compte d\u00e9sactiv\u00e9";
+        return '<div class="nfpl-accrow' + (off ? " off" : "") + '" data-uid="' + escA(norm(u.Id)) + '"><span class="nfpl-accav" style="' + (img ? "background-image:url('" + img + "')" : "") + '">' +
+          (img ? "" : esc((u.Name || "?").charAt(0).toUpperCase())) + "</span><div><b>" + esc(u.Name || "") + "</b><small>" + sub + "</small></div>" +
+          '<label class="nfpl-sw"><input type="checkbox"' + (off ? "" : " checked") + (ad ? " disabled" : "") + ' aria-label="Acc\u00e8s au planning pour ' + escA(u.Name || "") + '"><i></i></label></div>';
+      }).join("") + "</div>";
+      box.querySelectorAll(".nfpl-accrow input").forEach(function (cb) {
+        cb.addEventListener("change", function () {
+          var row = cb.closest(".nfpl-accrow"), id = row.getAttribute("data-uid"), sw = cb.closest(".nfpl-sw"), name = row.querySelector("b").textContent;
+          var next = blocked.filter(function (x) { return x !== id; });
+          if (!cb.checked) next.push(id);
+          sw.classList.add("busy");
+          send("POST", "Jellyflix/Planning/Access", null, { blocked: next }).then(function () {
+            blocked = next;
+            journalDirty = true;
+            row.classList.toggle("off", !cb.checked);
+            row.querySelector("small").textContent = cb.checked ? "Acc\u00e8s au planning" : "Pas d\u2019acc\u00e8s au planning";
+            toast(cb.checked ? "Acc\u00e8s rendu \u00e0 " + name : "Planning retir\u00e9 \u00e0 " + name);
+          }, function (e) {
+            cb.checked = !cb.checked;
+            toast(e && e.status === 404 ? "Mets \u00e0 jour Jellyflix Planning sur le serveur" : "Erreur : " + errMsg(e));
+          }).then(function () { sw.classList.remove("busy"); });
+        });
+      });
+    }, function (e) {
+      box.innerHTML = '<div class="nfpl-empty">' + (e && e.status === 404 ? "La liste noire arrive avec Jellyflix Planning 1.1 c\u00f4t\u00e9 serveur : mets le plugin \u00e0 jour et red\u00e9marre Jellyfin." :
+        "Impossible de lire les utilisateurs (" + esc(errMsg(e)) + ").") + "</div>";
+    });
   }
 
   function occDialog(ev, k) {
@@ -1487,14 +1775,15 @@
       (tracks(ev) ? '<div class="nfpl-checks" style="margin-top:.7rem"><label><input type="checkbox" class="o-free"' + (o.free ? " checked" : "") +
         "> Pas d\u2019\u00e9pisode pr\u00e9cis ce jour-l\u00e0 (le suivi reprend \u00e0 la s\u00e9ance suivante)</label></div>" : "") +
       '<p class="nfpl-hint">Changer le nombre d\u2019\u00e9pisodes d\u00e9cale automatiquement les s\u00e9ances suivantes.</p>',
-      [{ label: "Annuler" }, { label: "Enregistrer", pri: true, act: function (d) {
+      [{ label: '<span class="material-icons">delete_forever</span>Supprimer cette date', danger: true, act: function (d) { d.close(); delDateDialog(ev, k); return false; } },
+       { label: "Annuler" }, { label: "Enregistrer", pri: true, act: function (d) {
         var b = d.body, time = b.querySelector(".o-time").value, per = b.querySelector(".o-per");
         return setOv(ev.id, k, {
           time: time && time !== ev.time ? time : null,
           per: per && parseInt(per.value, 10) > 0 && (ev.epMode === "fit" || parseInt(per.value, 10) !== (ev.per || 1)) ? parseInt(per.value, 10) : null,
           note: b.querySelector(".o-note").value.trim() || null,
           free: b.querySelector(".o-free") && b.querySelector(".o-free").checked ? true : null
-        }).then(function () { toast("Enregistr\u00e9"); });
+        }, noteFor(ev, "Date modifi\u00e9e", k)).then(function () { toast("Enregistr\u00e9"); });
       } }]);
   }
 
@@ -1509,7 +1798,7 @@
           var e = dt.events.filter(function (x) { return x.id === ev.id; })[0];
           if (!e) return false;
           e.anchor = anchorFor(saList[idx], idx, k);
-        }).then(function () { toast("La suite du planning a \u00e9t\u00e9 recal\u00e9e"); });
+        }, noteFor(ev, "\u00c9pisodes choisis (" + entryLabel(saList[idx]) + ")", k)).then(function () { toast("La suite du planning a \u00e9t\u00e9 recal\u00e9e"); });
       } }
     ]);
     var saList = [];
@@ -1532,7 +1821,7 @@
       return send("POST", "Playlists", null, { Name: STORE_NAME, UserId: uid(), MediaType: "Video", IsPublic: false, Ids: [] }, true).then(function (r) {
         var id = r && (r.Id || r.id);
         if (!id) throw new Error("cr\u00e9ation impossible");
-        return savePlan(function (d) { d.imgStore = id; }).then(function () { return id; });
+        return savePlan(function (d) { d.imgStore = id; }, "Rangement des images du planning cr\u00e9\u00e9").then(function () { return id; });
       });
     }
     return loadPlan(true).then(function (d) {
@@ -2041,7 +2330,7 @@
         var i = -1;
         dt.events.forEach(function (x, j) { if (x.id === e.id) i = j; });
         if (i >= 0) dt.events[i] = e; else dt.events.push(e);
-      }); }).then(function () { toast(isNew ? "S\u00e9ance cr\u00e9\u00e9e" : "S\u00e9ance enregistr\u00e9e"); if (tab === "past") tab = "cal"; return true; });
+      }, noteFor(e, isNew ? "S\u00e9ance cr\u00e9\u00e9e" : "S\u00e9ance modifi\u00e9e")); }).then(function () { toast(isNew ? "S\u00e9ance cr\u00e9\u00e9e" : "S\u00e9ance enregistr\u00e9e"); if (tab === "past") tab = "cal"; return true; });
     }
 
     renderContent();
@@ -2114,7 +2403,7 @@
 
   var homeSig = "";
   function renderHome() {
-    if (!isHomeRoute() || !loaded || lsGet("nf_plan_home", "1") === "0") { removeHome(); return; }
+    if (!isHomeRoute() || !loaded || denied || lsGet("nf_plan_home", "1") === "0") { removeHome(); return; }
     var host = homeHost();
     if (!host) return;
     var list = upcoming(14, 6);
@@ -2134,7 +2423,8 @@
         '<div class="nfpl-when">' + esc(dayLabel(o.start)) + " \u00b7 " + hm(o.start) + (live ? ' <span class="nfpl-badge live">En cours</span>' :
           o.start - now < 6 * 3600000 ? ' <span class="nfpl-badge soon">' + untilLabel(o.start - now) + "</span>" : "") + "</div>" +
         "<b>" + esc(titleOf(o.ev)) + "</b>" + (o.ev.kind !== "free" ? '<small data-hfill="' + o.ev.id + '" data-k="' + o.key + '">\u2026</small>' : "<small>" + esc(o.ev.note || "") + "</small>") +
-        "</div>" + (o.ev.kind !== "free" ? '<button class="nfpl-btn white sm" data-hplay><span class="material-icons">play_arrow</span>Lancer</button>' : "") + "</div>";
+        "</div>" + (o.ev.kind !== "free" ? '<button class="nfpl-btn white sm" data-hplay><span class="material-icons">play_arrow</span>Lancer</button>' : "") +
+        (hasFiche(o.ev) ? '<button class="nfpl-hinfo" data-hinfo title="Voir la fiche" aria-label="Voir la fiche"><span class="material-icons">info</span></button>' : "") + "</div>";
     }).join("") + "</div>";
     if (!sec.isConnected || (host.before && sec.nextElementSibling !== host.before)) host.parent.insertBefore(sec, host.before || null);
     sec.querySelectorAll("[data-hfill]").forEach(function (sm) {
@@ -2150,7 +2440,7 @@
           return;
         }
         sm.textContent = (en.length && en.every(function (x) { return x.ext; }) ? "\ud83c\udf10 " : "") +
-          (en.length ? en.map(function (x) { return entryLabel(x).split(" \u00b7 ")[0]; }).join(", ") + (en.length === 1 ? " \u00b7 " + (en[0].Name || "") : "") : "Fin de la liste \ud83c\udf89");
+          (en.length ? en.map(function (x) { return entryLabel(x).split(" \u00b7 ")[0]; }).join(", ") + (en.length === 1 && en[0].Type === "Episode" ? " \u00b7 " + (en[0].Name || "") : "") : "Fin de la liste \ud83c\udf89");
         if (en.length && en.every(function (x) { return x.ext; })) {
           var hp = sm.closest(".nfpl-hcard") && sm.closest(".nfpl-hcard").querySelector("[data-hplay]");
           if (hp) hp.remove();
@@ -2169,6 +2459,7 @@
       e.preventDefault();
       e.stopPropagation();
       if (t.closest("[data-hplay]")) onAct("play", card.getAttribute("data-ev"), card.getAttribute("data-k"));
+      else if (t.closest("[data-hinfo]")) onAct("info", card.getAttribute("data-ev"), card.getAttribute("data-k"));
       else openOverlay({ tab: "cal", day: card.getAttribute("data-k") });
       return;
     }
@@ -2178,7 +2469,7 @@
 
   /* ---------- Rappels ---------- */
   function remind() {
-    if (!loaded || lsGet("nf_plan_remind", "1") === "0" || /^#\/video/.test(location.hash)) return;
+    if (!loaded || denied || lsGet("nf_plan_remind", "1") === "0" || /^#\/video/.test(location.hash)) return;
     var now = new Date(), cand = upcoming(1, 5);
     for (var i = 0; i < cand.length; i++) {
       var o = cand[i], before = o.start - now, kind = before > 0 && before <= 3600000 ? "soon" : before <= 0 && -before < 900000 ? "start" : null;
@@ -2220,7 +2511,7 @@
   var panelBtn = false, dashLink = false;
   function ensureLaunchers() {
     if (!uid()) return;
-    if (!panelBtn) {   // raccourci de la page Réglages (Jellyflix Core)
+    if (!panelBtn && loaded && !denied) {   // raccourci de la page Réglages (Jellyflix Core), seulement avec l'accès
       panelBtn = true;
       Jellyflix.settings.button({ id: "nfpl-panel-btn", label: "\ud83d\udcc5 Planning des s\u00e9ances", order: 30, onClick: function () { openOverlay({ tab: "cal" }); } });
     }
@@ -2283,4 +2574,5 @@
   setTimeout(function () { syncRoute(false); }, 1500);
 
   window.nfPlanning = { open: openOverlay, close: closeOverlay, reload: function () { return loadPlan(true).then(refreshAll); } };
+  Object.defineProperty(window.nfPlanning, "allowed", { get: function () { return !denied; } });
 })();

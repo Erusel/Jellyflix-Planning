@@ -21,5 +21,5 @@ public sealed class Plugin : BasePlugin<PluginConfiguration>
 
     public override Guid Id => Guid.Parse("36d91797-fa03-4d8e-acfe-51ae114a6694");
 
-    public override string Description => "Séances répétables (séries, films, listes), calendrier, bloc « Au programme » sur l'accueil, rappels, bouton Lancer et export .ics. Le planning est enregistré sur le serveur par le plugin. Nécessite Jellyflix Core.";
+    public override string Description => "Séances répétables (séries, films, listes), calendrier, bloc « Au programme » sur l'accueil, rappels, bouton Lancer, export .ics, journal des modifications et liste noire. Le planning est enregistré sur le serveur par le plugin. Nécessite Jellyflix Core.";
 }
